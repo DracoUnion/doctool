@@ -101,7 +101,8 @@ def is_captcha_challenge(page: CdpPage, el_chk: str):
     return bool(page.evaluate(_DDOS_DETECT_JS))
 
 
-def wait_for_captcha_img(page: CdpPage):
+def wait_for_captcha_img(page: CdpPage, timeout_ms=600_000):
+    deadline = time.time() + timeout_ms / 1000.0
     while True:
         img_url = page.evaluate(f'''
             (() => {{
@@ -110,17 +111,26 @@ def wait_for_captcha_img(page: CdpPage):
                 return innerDoc.querySelector("{selectors["captcha_img"]}").src;
             }})()
         ''')
-        if img_url.startswith('data:'):
+        if img_url and img_url.startswith('data:'):
             return img_url
+        if time.time() > deadline:
+            raise TimeoutError(f'等待验证码图片超时（{timeout_ms}ms）')
         time.sleep(0.5)
 
 def wait_for_captcha_clear(page: CdpPage, el_chk: str, timeout_ms=600_000, args=None):
-    """等待用户在可见 Chrome 窗口中完成人工验证。"""
+    """等待用户在可见 Chrome 窗口中完成人工验证。
+
+    timeout_ms 是本次验证的总预算：iframe 等待 + OCR + 图片加载共享同一
+    个 deadline，任一环节超时即抛 TimeoutError，由上层重试或放弃，避免死循环。
+    """
+    deadline = time.time() + timeout_ms / 1000.0
+    remaining = lambda: max(1, int(deadline - time.time()))
     # self.send('Page.bringToFront', timeout_ms=10_000)
     print(f'等待验证码模块加载...')
     page.wait_for_iframe_selector(
-        selectors['captcha_iframe'], 
+        selectors['captcha_iframe'],
         selectors['captcha_div'],
+        timeout_ms=remaining(),
     )
     time.sleep(1)
     print(f'点击人机验证按钮...')
@@ -134,10 +144,11 @@ def wait_for_captcha_clear(page: CdpPage, el_chk: str, timeout_ms=600_000, args=
     time.sleep(1)
     print(f'等待验证码图片加载...')
     page.wait_for_iframe_selector(
-        selectors['captcha_iframe'], 
+        selectors['captcha_iframe'],
         selectors['captcha_img'],
+        timeout_ms=remaining(),
     )
-    img_url = wait_for_captcha_img(page)
+    img_url = wait_for_captcha_img(page, remaining())
     print('img_url: ' + img_url[:50] + '...')
     img_data = img_url[len('data:image/png;base64,'):]
     img_data = base64.b64decode(img_data)
@@ -166,7 +177,11 @@ def cdp_get_html(page: CdpPage, url: str, el_chk: str = None,
                  args=None) -> str:
     """导航页面，必要时等待用户完成 DDoS-Guard 人工验证。"""
     page.goto(url)
+    deadline = time.time() + ddos_timeout_ms / 1000.0
     while is_captcha_challenge(page, el_chk):
+        if time.time() > deadline:
+            raise TimeoutError(
+                f'DDoS-Guard 人机验证在 {ddos_timeout_ms}ms 内未通过：{label}')
         wait_for_captcha_clear(page, el_chk, ddos_timeout_ms, args)
     if el_chk:
         page.wait_for_selector(el_chk)
