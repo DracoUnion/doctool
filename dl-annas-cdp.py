@@ -101,8 +101,8 @@ def is_captcha_challenge(page: CdpPage, el_chk: str):
     return bool(page.evaluate(_DDOS_DETECT_JS))
 
 
-def wait_for_captcha_img(page: CdpPage, timeout_ms=600_000):
-    deadline = time.time() + timeout_ms / 1000.0
+def wait_for_captcha_img(page: CdpPage, timeout=60):
+    deadline = time.time() + timeout
     while True:
         img_url = page.evaluate(f'''
             (() => {{
@@ -114,16 +114,16 @@ def wait_for_captcha_img(page: CdpPage, timeout_ms=600_000):
         if img_url and img_url.startswith('data:'):
             return img_url
         if time.time() > deadline:
-            raise TimeoutError(f'等待验证码图片超时（{timeout_ms}ms）')
+            raise TimeoutError(f'等待验证码图片超时（{timeout}s）')
         time.sleep(0.5)
 
-def wait_for_captcha_clear(page: CdpPage, el_chk: str, timeout_ms=600_000, args=None):
+def wait_for_captcha_clear(page: CdpPage, el_chk: str, timeout=60, args=None):
     """等待用户在可见 Chrome 窗口中完成人工验证。
 
     timeout_ms 是本次验证的总预算：iframe 等待 + OCR + 图片加载共享同一
     个 deadline，任一环节超时即抛 TimeoutError，由上层重试或放弃，避免死循环。
     """
-    deadline = time.time() + timeout_ms / 1000.0
+    deadline = time.time() + timeout
     remaining = lambda: max(1, int(deadline - time.time()))
     # self.send('Page.bringToFront', timeout_ms=10_000)
     print(f'等待验证码模块加载...')
@@ -173,27 +173,27 @@ def wait_for_captcha_clear(page: CdpPage, el_chk: str, timeout_ms=600_000, args=
 # ─────────────────────────── 原 annas.py 的逻辑（仅替换 driver） ───────────────────────────
 
 def cdp_get_html(page: CdpPage, url: str, el_chk: str = None,
-                 ddos_timeout_ms=600_000, label='', headless=False,
+                 ddos_timeout=60, label='', headless=False,
                  args=None) -> str:
     """导航页面，必要时等待用户完成 DDoS-Guard 人工验证。"""
     page.goto(url)
-    deadline = time.time() + ddos_timeout_ms / 1000.0
+    deadline = time.time() + ddos_timeout
     while is_captcha_challenge(page, el_chk):
         if time.time() > deadline:
             raise TimeoutError(
-                f'DDoS-Guard 人机验证在 {ddos_timeout_ms}ms 内未通过：{label}')
-        wait_for_captcha_clear(page, el_chk, ddos_timeout_ms, args)
+                f'DDoS-Guard 人机验证在 {ddos_timeout}s 内未通过：{label}')
+        wait_for_captcha_clear(page, el_chk, ddos_timeout, args)
     if el_chk:
         page.wait_for_selector(el_chk)
     return page.html()
 
 
 def cdp_get_html_retry(page: CdpPage, url: str, el_chk: str = None, retry: int = 10,
-                       ddos_timeout_ms=600_000, label='', headless=False,
+                       ddos_timeout=60, label='', headless=False,
                        args=None) -> str:
     for i in range(retry):
         try:
-            return cdp_get_html(page, url, el_chk, ddos_timeout_ms, label, headless, args)
+            return cdp_get_html(page, url, el_chk, ddos_timeout, label, headless, args)
         except KeyboardInterrupt:
             raise
         except Exception:
@@ -389,7 +389,7 @@ def reg_subparser(subparsers):
     annas_fetch_parser.add_argument("-l", "--lang", default=[], nargs='+', help="语言")
     annas_fetch_parser.add_argument("-x", "--ext", default=[], nargs='+', help="扩展名")
     annas_fetch_parser.add_argument("-r", "--retry", type=int, default=10, help="重试")
-    annas_fetch_parser.add_argument("--ddos-timeout", type=int, default=600,
+    annas_fetch_parser.add_argument("--ddos-timeout", type=int, default=60,
                                     help="人工验证最长等待秒数")
     annas_fetch_parser.add_argument("-y", "--year", type=int, help="年份")
     annas_fetch_parser.add_argument("-H", "--no_headless", action='store_true', help="有头模式")
@@ -412,7 +412,7 @@ def main():
     reg_subparser(subparsers)
     args = parser.parse_args()
     args.no_headless = getattr(args, 'no_headless', False)
-    args.ddos_timeout = getattr(args, 'ddos_timeout', 600) * 1000
+    args.ddos_timeout = getattr(args, 'ddos_timeout', 60)
     args.func(args)
 
 
