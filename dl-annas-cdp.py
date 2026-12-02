@@ -273,6 +273,47 @@ def annas_fetch(args):
         f.close()
 
 
+def download_resume(link, fname, fname_bak, retry=10, chunk_size=256 * 1024):
+    """断点续传 + 出错重试地下载 link 到 fname。
+
+    每次尝试都先读取 fname_bak 已有的字节数，带 Range 头从断点接着下；
+    服务端不支持 Range（返回 200 而非 206）则从头覆盖。下载过程中遇到
+    HTTP/网络异常时重试，最多 retry 次，已写入的部分在下次尝试中续传。
+    """
+    for attempt in range(1, retry + 1):
+        start = os.path.getsize(fname_bak) if os.path.isfile(fname_bak) else 0
+        headers = dict(dft_hdr)
+        if start > 0:
+            headers['Range'] = f'bytes={start}-'
+        try:
+            r = request_retry('GET', link, headers=headers, stream=True,
+                              timeout=(60, 600), retry=retry)
+            r.raise_for_status()
+            # 206=部分内容（续传）；200=服务端忽略 Range，需从头重下
+            mode = 'ab' if r.status_code == 206 else 'wb'
+            fsize = start + int(r.headers.get('Content-Length', 0))
+            num_chunks = (fsize + chunk_size - 1) // chunk_size
+            with open(fname_bak, mode) as f:
+                for data in tqdm.tqdm(
+                    r.iter_content(chunk_size),
+                    total=num_chunks, 
+                    initial=start // chunk_size,
+                ):
+                    f.write(data)
+                    f.flush()
+            if start >= fsize:
+                raise IOError(f'下载未完成（{start}/{fsize}）')
+            os.rename(fname_bak, fname)
+            return
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            print(f'下载出错，重试 {attempt}/{retry}：{link}')
+            traceback.print_exc()
+            if attempt == retry:
+                raise
+
+
 def download_annas(args):
     with cdp_create_driver(not args.no_headless) as page:
         hash_ = args.hash
@@ -304,20 +345,7 @@ def download_annas(args):
                                   args.ddos_timeout, f'slow:{hash_}', not args.no_headless, args)
         rt = pq(html)
         link = rt.find('.bg-gray-200').eq(0).text().strip()
-        r = request_retry('GET', link, headers=dft_hdr, stream=True,
-                          timeout=(60, 600))
-        r.raise_for_status()
-        fsize = int(r.headers['Content-Length'])
-        chunk_size = 8192
-        num_chunks = (fsize + chunk_size - 1) // chunk_size
-        with open(fname_bak, 'wb') as f:
-            for data in tqdm.tqdm(
-                r.iter_content(chunk_size),
-                total=num_chunks,
-            ):
-                f.write(data)
-                f.flush()
-        os.rename(fname_bak, fname)
+        download_resume(link, fname, fname_bak, args.retry)
 
 
 def annas_dedup(args):
