@@ -160,12 +160,14 @@ def cmd_fetch(args):
                 continue
             cat_ids = []
             for u in urls:
+                print(u)
                 try:
                     html = fetch_page(u)
                 except Exception as e:
                     log("  分页失败 %s: %s" % (u, e))
                     continue
                 for c, pid in RE_DETAIL.findall(html):
+                    print(pid)
                     if c != cat or pid in seen:
                         continue
                     seen.add(pid)
@@ -174,7 +176,7 @@ def cmd_fetch(args):
                     if pid not in CAT_CACHE:
                         CAT_CACHE[pid] = cat
                     out.write(pid + "\n")
-            out.flush()
+                    out.flush()
             total += len(cat_ids)
             log("[%d/%d] %-8s %4d 个 (累计 %d)"
                 % (idx, len(cats), cat, len(cat_ids), total))
