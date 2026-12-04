@@ -150,7 +150,7 @@ def cmd_fetch(args):
 
     seen = set()
     total = 0
-    out = open(args.output, "w", encoding="utf-8")
+    out = open(args.output, "a", encoding="utf-8")
     try:
         for idx, cat in enumerate(cats, 1):
             try:
