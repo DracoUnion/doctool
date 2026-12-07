@@ -336,7 +336,7 @@ def download_annas(args):
             .filter(lambda i, el: 'no waitlist' in pq(el).text())
         if not el_links_li:
             print(f'{fname} 未找到下载链接')
-            open(skip_fname, encoding='utf8').close()
+            open(skip_fname, 'w', encoding='utf8').close()
             return
 
         url = pq(random.choice(el_links_li)).children('a').attr('href')
