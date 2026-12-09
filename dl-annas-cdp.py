@@ -323,7 +323,14 @@ def download_annas(args):
         rt = pq(html)
         title = rt.find('div.font-semibold:nth-child(4)') \
             .text().strip().replace(' 🔍', '')
-        ext = rt.find('.text-gray-800').text().split(' · ')[1].lower()
+        ext_cands = rt.find('.text-gray-800').text().split(' · ')
+        ext_cands = [
+            e for e in ext_cands if re.search(r'^\w+$', e)
+        ]
+        if not ext_cands:
+            print(f'{title} 获取扩展名失败！')
+            return
+        ext = ext_cands[0].lower()
         fname = fname_escape(f'{title[:200]}.{ext}')
         fname_bak = fname_escape(f'{fname}.bak')
         skip_fname = re.sub(r'\.\w+$', '', fname) + '.skip'
