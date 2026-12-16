@@ -100,15 +100,13 @@ def _probe_filename(url: str, md5: str):
     return md5, True
 
 
-def _fetch_get_link(host: str, md5: str, retry: int = 3):
+def _fetch_get_link(html: str, host: str, retry: int = 3):
     """先访问 ads.php?md5= 页面，从中解析出 GET(get.php?md5=&key=) 下载链接。
 
     ads.php 页面里有一个 <a href="get.php?md5=...&key=..."><h2>GET</h2></a>，
     这个链接才是真正的文件下载入口（key 是页面里生成的取件码）。返回绝对 URL；
     页面里没有该链接（比如这个镜像没有这个文件）时返回 None。
     """
-    url = f'https://{host}/ads.php?md5={md5}'
-    html = req_get_html(url, label=f'ads:{md5}', retry=retry)
     m = re.search(r'href="([^"]*get\.php\?[^"]*)"', html)
     if not m:
         return None
@@ -173,16 +171,20 @@ def download_libgen(args):
     base_skip = re.sub(r'\.\w+$', '', fname_escape(md5)) + '.skip'
 
     try:
-        getlink = _fetch_get_link(host, md5)
+        url = f'https://{host}/ads.php?md5={md5}'
+        html = req_get_html(url, label=f'ads:{md5}', retry=args.retry)
+        getlink = _fetch_get_link(html, host)
         if not getlink:
             print(f'{host}: ads.php 未提供 GET 链接')
             open(base_skip, 'w', encoding='utf8').close()
             return
-        fname, ok = _probe_filename(getlink, md5)
-        if not ok:
+        # fname, ok = _probe_filename(getlink, md5)
+        m = re.search(r'Title: (.+?)<br>', html)
+        if not m:
             print(f'{host}: GET 链接未返回文件')
             open(base_skip, 'w', encoding='utf8').close()
             return
+        fname = m.group(1)
         fname = fname_escape(fname)
         fname_bak = fname + '.bak'
         skip_fname = re.sub(r'\.\w+$', '', fname) + '.skip'
