@@ -6,7 +6,7 @@
     python dl-libgen.py single <id> [--host libgen.gl] [-r 10]   # 单文件下载
     python dl-libgen.py batch list.jsonl [-t 8] [--host libgen.gl]
     python dl-libgen.py fetch kw out.jsonl [-st 1] [-ed 5] [-c libgen]  # 抓取搜索列表
-    python dl-libgen.py dedup list.jsonl [-s 0.8]               # 按标题去重
+    python dl-libgen.py dedup list.jsonl [-s 0.8] [-w N]       # 按标题去重（rapidfuzz，-w 并行核心数，-1=全部）
     python dl-libgen.py dedup-files list.jsonl <dir> [-s 0.8]    # 按目录内书籍文件去重
 
 分工：randombook.org 负责搜索 / 元数据 / 解析 md5；libgen.gl 的 ads.php -> get.php
@@ -47,7 +47,12 @@ import unicodedata
 import requests
 import tqdm
 from concurrent.futures import ThreadPoolExecutor
-from difflib import SequenceMatcher
+try:
+    from rapidfuzz import fuzz as rf_fuzz, process as rf_process
+    _HAVE_RF = True
+except ImportError:
+    rf_fuzz = rf_process = None
+    _HAVE_RF = False
 from urllib.parse import quote_plus
 
 import urllib3
@@ -363,29 +368,104 @@ def libgen_fetch(args):
     f.close()
 
 
+# ─────────── dedup：rapidfuzz 模糊去重（可多核并行，workers=-1 用满核心）───────────
+
+_RF_STATE = {}   # 每个 worker 进程内的共享状态，由 multiprocessing.Pool initializer 注入
+
+
+def _rf_norm(s: str) -> str:
+    """归一化：取第一个冒号（英文 : / 中文 ：）前作为比较用的标题。"""
+    return s.split(':')[0].split('：')[0]
+
+
+def _rf_worker_init(titles, cutoff, k):
+    _RF_STATE.update(titles=titles, cutoff=cutoff, k=k)
+
+
+def _rf_worker_work(chunk):
+    """对一个下标块，算出每个条目在"整份标题列表"里相似（score>=cutoff）的邻居下标。"""
+    titles = _RF_STATE['titles']
+    cutoff = _RF_STATE['cutoff']
+    k = _RF_STATE['k']
+    out = {}
+    for i in chunk:
+        res = rf_process.extract(titles[i], titles, limit=k, scorer=rf_fuzz.WRatio,
+                                 score_cutoff=cutoff, processor=_rf_norm)
+        out[i] = [m[2] for m in res]   # m[2] = 该邻居在 titles 中的下标
+    return out
+
+
+def _rf_neighbors(titles, cutoff, workers):
+    """并行计算每个条目"相似邻居下标集"。
+
+    workers == -1 用满全部核心；== 1 走单进程（不建池，省开销）。
+    用 multiprocessing.Pool：initializer 把 titles/cutoff 一次性注入各 worker，
+    再按核心数切片、pool.map 保序，避免把大列表反复 pickle 传输。
+    """
+    n = len(titles)
+    k = n
+    if n <= 1:
+        return {}
+    if workers == 1:
+        return {i: [m[2] for m in rf_process.extract(
+            titles[i], titles, limit=k, scorer=rf_fuzz.WRatio,
+            score_cutoff=cutoff, processor=_rf_norm)] for i in range(n)}
+
+    import multiprocessing as mp
+    nproc = mp.cpu_count() if workers == -1 else max(1, workers)
+    nproc = min(nproc, n)
+    chunks = [list(range(a, b))
+              for a, b in ((i * n // nproc, min(n, (i + 1) * n // nproc))
+                           for i in range(nproc))
+              if a < b]
+    ctx = mp.get_context('spawn')
+    with ctx.Pool(processes=len(chunks), initializer=_rf_worker_init,
+                  initargs=(titles, cutoff, k)) as pool:
+        merged = {}
+        for part in pool.map(_rf_worker_work, chunks):
+            merged.update(part)
+    return merged
+
+
 def annas_dedup(args):
+    """按标题模糊去重：某条与"更早已保留条目"相似（WRatio >= 阈值）则丢弃，保留先出现者。
+
+    相似度改用 rapidfuzz（C 实现，远快于旧版 Python 的 SequenceMatcher.ratio），
+    并把 O(n²) 的比对摊到多核（-w/--workers，-1=全部核心）。语义与旧版一致，
+    只是 scorer 换成 rapidfuzz.WRatio。覆盖写回原 JSONL。
+    """
     if not args.flist.endswith('.jsonl'):
         print('请提供 JSONL 文件')
         return
-    li = open(args.flist, encoding='utf8').read().split('\n')
-    li = [l for l in li if l.strip()]
-    li = [json.loads(it) for it in li]
+    if not _HAVE_RF:
+        print('缺少依赖：请先安装 rapidfuzz（pip install rapidfuzz）')
+        return
 
-    norm = lambda s: s.split(':')[0].split('：')[0]
-    calc_sim = lambda s1, s2: SequenceMatcher(None, s1, s2).ratio()
-    kept_name = []
-    kept = []
-    for it in li:
-        name = norm(it['title'])
-        print(name)
-        if any(calc_sim(name, k) >= args.sim for k in kept_name):
-            continue
-        kept_name.append(name)
-        kept.append(it)
+    li = [l for l in open(args.flist, encoding='utf8').read().split('\n') if l.strip()]
+    items = [json.loads(l) for l in li]
+    n = len(items)
+    if n <= 1:
+        print('done...（仅 1 条，无需去重）')
+        return
 
-    li = [json.dumps(it, ensure_ascii=False) for it in kept]
-    open(args.flist, 'w', encoding='utf8').write('\n'.join(li))
-    print('done...')
+    titles = [it.get('title', '') for it in items]
+    cutoff = args.sim * 100.0
+    neighbors = _rf_neighbors(titles, cutoff, args.workers)
+
+    # 顺序 keep-first：与"已保留的更早条目"相似才丢（neighbors 含自身与后序，
+    # 但此时它们都还没进 kept_set，所以实际只对更早的已保留者生效）。
+    kept_set, drop = set(), set()
+    for i in range(n):
+        if any(j in kept_set for j in neighbors[i]):
+            drop.add(i)
+        else:
+            kept_set.add(i)
+
+    kept_items = [items[i] for i in range(n) if i not in drop]
+    open(args.flist, 'w', encoding='utf8').write(
+        '\n'.join(json.dumps(it, ensure_ascii=False) for it in kept_items))
+    print(f'done...（{n} -> {len(kept_items)}，丢弃 {len(drop)}，'
+          f'阈值 {args.sim}，scorer=WRatio，workers={args.workers}）')
 
 
 # ─────────────────── dedup-files：按目录内书籍文件对 JSONL 去重 ───────────────────
@@ -509,6 +589,8 @@ def reg_subparser(subparsers):
     dedup_parser = subparsers.add_parser("dedup", help="按标题去重")
     dedup_parser.add_argument("flist", help="JSONL 列表文件")
     dedup_parser.add_argument("-s", "--sim", type=float, default=0.8, help="相似度")
+    dedup_parser.add_argument("-w", "--workers", type=int, default=-1,
+                              help="并行进程数（-1=全部核心，默认；1=单进程不建池）")
     dedup_parser.set_defaults(func=annas_dedup)
 
     dedup_files_parser = subparsers.add_parser("dedup-files", help="按目录内书籍文件去重 JSONL")
