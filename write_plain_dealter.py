@@ -283,8 +283,8 @@ def build_rewrite_prompt(problems, title: str, content: str,
 """
 
 
-def convert_one(path, client, model, requirements, example, max_rounds,
-                temp, max_tokens):
+def convert_one(path, client: OpenAiClient, model, requirements, example, max_rounds,
+                temp, max_tokens, retry):
     """转换单篇，边生成边审核，不通过则本地拆段或让LLM重写。
 
     返回 (title, story) 或 None。
@@ -296,7 +296,7 @@ def convert_one(path, client, model, requirements, example, max_rounds,
         return None, "正文为空"
 
     prompt = build_convert_prompt(title, content, requirements, example)
-    story = client.call_llm(prompt, model, temp=temp, max_tokens=max_tokens)
+    story = client.call_llm_retry(prompt, model, temp=temp, max_tokens=max_tokens, retry=retry)
 
     for _ in range(max_rounds):
         problems = audit(story)
@@ -383,7 +383,8 @@ def run_gen(args):
 
     def _tr(path):
         return convert_one(path, client, args.model, requirements, example,
-                                 args.max_review, args.temp, args.max_tokens)
+                                 args.max_review, args.temp, args.max_tokens,
+                                 args.retry)
 
     done = 0
     lock = threading.Lock()
@@ -473,19 +474,20 @@ def main():
     p_gen.add_argument("-n", "--count", type=int, default=None,
                        help="随机读取的MD文件数量，默认全部读取")
     p_gen.add_argument("-o", "--out", default=".", help="输出目录，默认当前目录")
-    p_gen.add_argument("-r", "--max-review", type=int, default=3,
+    p_gen.add_argument("-mr", "--max-review", type=int, default=3,
                        help="审核最大次数，默认3")
     p_gen.add_argument("-t", "--threads", type=int, default=32,
                        help="并发线程数，默认32")
-    p_gen.add_argument("--key", default=os.environ.get("OPENAI_API_KEY"),
+    p_gen.add_argument("-k", "--key", default=os.environ.get("OPENAI_API_KEY"),
                        help="LLM KEY，默认环境变量 OPENAI_API_KEY")
-    p_gen.add_argument("--host", default=os.environ.get("OPENAI_BASE_URL"),
+    p_gen.add_argument("-u", "--host", default=os.environ.get("OPENAI_BASE_URL"),
                        help="LLM地址，默认环境变量 OPENAI_BASE_URL")
-    p_gen.add_argument("--model", default=os.environ.get("OPENAI_CHAT_MODEL"),
+    p_gen.add_argument("-m", "--model", default=os.environ.get("OPENAI_CHAT_MODEL"),
                        help="模型名称，默认环境变量 OPENAI_CHAT_MODEL")
     p_gen.add_argument("--temp", type=float, default=0.95, help="采样温度，默认0.95")
-    p_gen.add_argument("--max-tokens", type=int, default=35000,
+    p_gen.add_argument("-mt", "--max-tokens", type=int, default=35000,
                        help="单次生成最大token数，默认35000")
+    p_gen.add_argument("-r", "--retry", type=int, default=1_000_000, help="重试次数")
     p_gen.set_defaults(func=run_gen)
 
     # merge
