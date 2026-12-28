@@ -433,6 +433,7 @@ def run_merge(args):
     files = sorted(p for p in src.glob("老实人报：*.md") if p.is_file())
     if not files:
         sys.exit(f"[FATAL] 目录下没有老实人报MD文件: {src}")
+    random.shuffle(files)
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
