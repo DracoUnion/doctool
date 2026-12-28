@@ -3,16 +3,20 @@
 
 """write_plain_dealter.py
 
-把给定 MD 目录里随机抽取的文章，调用 BookerMarkdownTool.openai.OpenAIClient
-转换成“老实人报”风格的两性情感短篇小说，审核段落字数与总字数，
-每十篇合并成一篇保存为一个 MD 文件。
+把 MD 目录里的文章转换成“老实人报”风格的两性情感短篇小说，并把单篇合并成合集。
 
-用法示例：
-    python write_plain_dealter.py D:\docs\gzh\articles -n 20 -o D:\docs\gzh\out -r 3
-        --key sk-xxx --host https://api.example.com/v1 --model gpt-4o
+子命令：
+    gen    根据给定目录的 MD 文件随机抽取若干篇，调用 LLM 生成单篇老实人报
+           （含审核：普通段落≤80字、提示块≤300字、总字数2000-3000字），
+           保存到给定输出目录。支持多线程（-j/--jobs）。
+    merge  将给定目录中的老实人报按给定数量一组合并成合集，输出到给定输出目录。
 
 LLM 配置优先从命令行读取，缺省分别从环境变量
 OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_CHAT_MODEL 获取。
+
+用法示例：
+    python write_plain_dealter.py gen D:\\docs\\gzh\\articles -n 20 -o D:\\docs\\gzh\\out -j 4
+    python write_plain_dealter.py merge D:\\docs\\gzh\\out -o D:\\docs\\gzh\\merged --group-size 10
 """
 
 import argparse
@@ -20,12 +24,13 @@ import os
 import random
 import re
 import sys
-from pathlib import Path
-import traceback
+import threading
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 try:
-    from BookerMarkdownTool.openai import OpenAIClient, logger as oai_logger
+    from BookerMarkdownTool.openai import OpenAIClient as OpenAiClient, logger as oai_logger
 except Exception as exc:  # noqa: BLE001
     sys.exit(f"[FATAL] 无法导入 BookerMarkdownTool.openai.OpenAIClient: {exc}")
 
@@ -33,15 +38,28 @@ NORMAL_MAX = 80      # 普通段落最多 80 字
 HINT_MAX = 300       # 提示块最多 300 字
 TOTAL_MIN = 2000     # 全文最少 2000 字
 TOTAL_MAX = 3000     # 全文最多 3000 字
-CHUNK_SIZE = 10      # 每十篇合并成一篇
 LAO_PREFIX = "老实人报："
 
 # 按句号、问号、叹号后强制分段（保留标点）
 SENT_SPLIT = re.compile(r"(?<=[。！？])")
 
 
-EXAMPLE = '''
-# 暗恋算法：我在他面前“刷”了99次脸，他主动了
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+# ── 写作要求（内联自 AGENTS.md 之“老实人报写作要求”）──
+REQUIREMENTS = """1.  老实人报的形式为短篇小说，2000-3000 字，内容为两性情感，目的是帮助广大男性同胞摆脱老实人，实现情感自由。
+2.  小说正文需要忠实反应原文中的两性知识观点。剧情走向必须是男主或者女主运用了这些知识观点拿到了好的结果，取得成功。
+3.  除此之外，可以合理演绎，但不要有违背这些知识观点的剧情。
+4.  男主和女主需要起个有吸引力、动听的名字。
+5.  正文中不要直接输出这些知识观点，也不要从人物的对白里输出，而是采用融入剧情的方式，由人物的动作行为来表现。
+6.  知识观点需要以注释的形式来插入正文。具体来说，在体现该知识观点的剧情下方，以引用块的形式插入，并添加前缀“> 提示：”。不要都堆在最后面。
+7.  提示块不要超过 300 字，普通段落不要超过 80 字。长段落中间换行。
+8.  起个吸引人有网感的标题，添加前缀“老实人报：”。"""
+
+# ── 参考示例（内联自 老实人报示例.md）──
+EXAMPLE = """# 暗恋算法：我在他面前“刷”了99次脸，他主动了
 
 温以宁把咖啡杯放在沈砚工位旁边的矮柜上时，手没有抖。
 
@@ -151,35 +169,7 @@ EXAMPLE = '''
 
 温以宁后来在那个百科页面的浏览器标签页旁边加了一个新标签，标题只有一个字：成。
 
-> 提示：曝光效应的作用并不要求被注意的刺激具有明确的情感意义。重复的、中性的接触本身就可以提升好感，而一旦好感建立，后续的积极互动会进一步巩固这一效果。
-'''.strip()
-
-def read_text(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
-
-
-def load_requirements() -> str:
-    """从 AGENTS.md 提取“老实人报写作要求”一节作为写作要求。"""
-    return '''
-1.  老实人报的形式为短篇小说，2000-3000 字，内容为两性情感，目的是帮助广大男性同胞摆脱老实人，实现情感自由。
-2.  小说正文需要忠实反应原文中的两性知识观点。剧情走向必须是男主或者女主运用了这些知识观点拿到了好的结果，取得成功。
-3.  除此之外，可以合理演绎，但不要有违背这些知识观点的剧情。
-4.  男主和女主需要起个有吸引力、动听的名字。
-5.  正文中不要直接输出这些知识观点，也不要从人物的对白里输出，而是采用融入剧情的方式，由人物的动作行为来表现。
-6.  知识观点需要以注释的形式来插入正文。具体来说，在体现该知识观点的剧情下方，以引用块的形式插入，并添加前缀“> 提示：”。不要都堆在最后面。
-
-	示例：
-	
-	...
-	她把地点定在公司楼下那家咖啡馆。陈屿提议过城东一家“挺有氛围”的日料店，离她十二公里。她回：“我下班晚，就近喝杯东西吧，你要是方便就过来。”他沉默了两秒，说好。
-
-    > 提示：第一次见面的地点由谁定、谁迁就谁，会形成后续的默认设置。选自己方便的地点，不是控制对方，而是建立双方都能舒服进入的框架；对方愿不愿意走进这个框架，比他在框架里表现得多好更有信息量。
-	
-	...
-
-7.  提示块不要超过 300 字，普通段落不要超过 80 字。长段落中间换行。
-8.  起个吸引人有网感的标题，添加前缀“老实人报：”。
-    '''.strip()
+> 提示：曝光效应的作用并不要求被注意的刺激具有明确的情感意义。重复的、中性的接触本身就可以提升好感，而一旦好感建立，后续的积极互动会进一步巩固这一效果。"""
 
 
 def extract_title(text: str, fallback: str) -> str:
@@ -266,7 +256,7 @@ def build_convert_prompt(title: str, content: str, requirements: str, example: s
 【原文正文】
 {content}
 
-请直接输出小说全文，必须包含标题（前缀“{LAO_PREFIX}”）、正文和以引用块“> 提示：”形式插入正文中的知识点注释，不要输出任何其他说明。
+请直接输出小说全文，Markdown 格式，必须包含标题（前缀“# {LAO_PREFIX}”）、正文和以引用块“> 提示：”形式插入正文中的知识点注释，不要输出任何其他说明。
 """
 
 
@@ -289,21 +279,23 @@ def build_rewrite_prompt(problems, title: str, content: str,
 【上一版本存在的问题，必须修正】
 {chr(10).join(" - " + p for p in problems)}
 
-请直接输出重写后的小说全文，必须包含标题（前缀“{LAO_PREFIX}”）、正文和以引用块“> 提示：”形式插入正文中的知识点注释，不要输出任何其他说明。
+请直接输出重写后的小说全文，Markdown 格式，必须包含标题（前缀“# {LAO_PREFIX}”）、正文和以引用块“> 提示：”形式插入正文中的知识点注释，不要输出任何其他说明。
 """
 
 
 def convert_one(path, client, model, requirements, example, max_rounds,
                 temp, max_tokens):
-    """转换单篇，边生成边审核，不通过则本地拆段或让LLM重写。"""
+    """转换单篇，边生成边审核，不通过则本地拆段或让LLM重写。
+
+    返回 (title, story) 或 None。
+    """
     text = read_text(path)
     title = extract_title(text, path.stem)
     content = drop_title_line(text).strip()
     if not content:
-        print(f"[SKIP] {path}: 正文为空")
-        return None
+        return None, "正文为空"
 
-    prompt = build_convert_prompt(title, content, requirements, EXAMPLE)
+    prompt = build_convert_prompt(title, content, requirements, example)
     story = client.call_llm(prompt, model, temp=temp, max_tokens=max_tokens)
 
     for _ in range(max_rounds):
@@ -320,9 +312,12 @@ def convert_one(path, client, model, requirements, example, max_rounds,
         story = client.call_llm(prompt, model, temp=temp, max_tokens=max_tokens)
 
     remaining = audit(story)
-    if remaining:
-        print(f"[WARN] {path.name}: 审核未完全通过，已保留最后一版：{remaining[0]}")
-    return title, story
+    note = remaining[0] if remaining else None
+    if note:
+        print(f"{path.name}: {note}")
+    title = extract_title(story, path.stem)
+    content = drop_title_line(story).strip()
+    return title, content
 
 
 def cn_index(n: int) -> str:
@@ -352,59 +347,24 @@ def safe_name(name: str) -> str:
     return name or "合集"
 
 
-def merge_stories(stories):
-    """把最多10篇故事合并成一篇，遵照《老实人报合并要求》。
+# ── gen 子命令 ──────────────────────────────────────────
 
-    stories: list[(title, body)]
-    返回 (merged_title, merged_text)
-    """
-    merged_title = LAO_PREFIX + strip_lao_prefix(stories[0][0])
-    lines = [f"# {merged_title}", ""]
-    lines.append("> 以下是若干篇“老实人报”风格情感短篇的合集，每节内容均照原文保留，不做改动，供连续阅读。")
-    lines.append("")
-    for i, (title, body) in enumerate(stories, 1):
-        lines.append("---")
-        lines.append(f"{cn_index(i)}、{strip_lao_prefix(title)}")
-        lines.append("")
-        # 每节照搬原文章内容；各节自带的 # 标题行已由节标题“{序号}、{标题}”承担，这里去掉
-        lines.append(drop_title_line(body).strip())
-        lines.append("")
-    return merged_title, "\n".join(lines)
-
-
-def main():
-    oai_logger.setLevel(logging.DEBUG)
-    ap = argparse.ArgumentParser(description="MD文章转“老实人报”情感故事并按十篇合并保存")
-    ap.add_argument("md_dir", nargs="?", default=".", help="MD源目录，默认当前目录")
-    ap.add_argument("-n", "--count", type=int, default=None,
-                    help="随机读取的MD文件数量，默认全部读取")
-    ap.add_argument("-o", "--out", default=".", help="输出目录，默认当前目录")
-    ap.add_argument("-r", "--max-review", type=int, default=3,
-                    help="审核最大次数，默认3")
-    ap.add_argument("--key", default=os.environ.get("OPENAI_API_KEY"),
-                    help="LLM KEY，默认环境变量 OPENAI_API_KEY")
-    ap.add_argument("--host", default=os.environ.get("OPENAI_BASE_URL"),
-                    help="LLM地址，默认环境变量 OPENAI_BASE_URL")
-    ap.add_argument("--model", default=os.environ.get("OPENAI_CHAT_MODEL"),
-                    help="模型名称，默认环境变量 OPENAI_CHAT_MODEL")
-    ap.add_argument("--temp", type=float, default=0.7, help="采样温度，默认0.7")
-    ap.add_argument("--max-tokens", type=int, default=4096,
-                    help="单次生成最大token数，默认4096")
-    args = ap.parse_args()
-
+def run_gen(args):
+    """gen：随机抽取MD→调用LLM转换并审核→保存单篇老实人报到输出目录（多线程）。"""
     if not args.key or not args.host or not args.model:
         sys.exit(
             "[FATAL] 缺少 LLM 配置，请通过 --key/--host/--model 或环境变量 "
             "OPENAI_API_KEY/OPENAI_BASE_URL/OPENAI_CHAT_MODEL 提供"
         )
 
-    client = OpenAIClient(
+    client = OpenAiClient(
         api_key=args.key, 
         base_url=args.host,
-        no_think=True,
         stream=True,
+        no_think=True,
     )
-    requirements = load_requirements()
+    requirements = REQUIREMENTS
+    example = EXAMPLE
 
     src = Path(args.md_dir)
     if not src.is_dir():
@@ -421,33 +381,122 @@ def main():
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    stories = []
-    for idx, path in enumerate(picked, 1):
-        print(f"[{idx}/{k}] 转换: {path.name}")
-        try:
-            result = convert_one(path, client, args.model, requirements, EXAMPLE,
+    def _tr(path):
+        return convert_one(path, client, args.model, requirements, example,
                                  args.max_review, args.temp, args.max_tokens)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[ERR] {path.name}")
-            traceback.print_exc(exc)
-            continue
-        if result:
-            stories.append(result)
-            print(f"      OK: {result[0]}")
 
-    if not stories:
-        sys.exit("[FATAL] 没有成功转换任何文章")
+    done = 0
+    lock = threading.Lock()
+    total = len(picked)
+    with ThreadPoolExecutor(max_workers=args.threads) as ex:
+        futures = {ex.submit(_tr, p): p for p in picked}
+        for fut in as_completed(futures):
+            title, content = fut.result()
+            with lock:
+                done += 1
+                fname = safe_name(title) + ".md"
+                fpath = out_dir / fname
+                art = f'# {title}\n\n{content}'
+                fpath.write_text(art, encoding="utf-8")
+                print(f"[{done}/{total}] 保存: {fpath}")
+
+    print(f"\ngen 完成：共 {total} 篇，输出到 {out_dir}")
+
+
+# ── merge 子命令 ────────────────────────────────────────
+
+def merge_stories(stories):
+    """把一组故事合并成一篇，遵照《老实人报合并要求》。
+
+    stories: list[(title, body)]
+    返回 (merged_title, merged_text)
+    """
+    merged_title = LAO_PREFIX + strip_lao_prefix(stories[0][0])
+    lines = [f"# {merged_title}"]
+    # lines.append("> 以下是若干篇“老实人报”风格情感短篇的合集，每节内容均照原文保留，不做改动，供连续阅读。")
+    # lines.append("")
+    for i, (title, body) in enumerate(stories, 1):
+        lines.append("---")
+        lines.append(f"## {cn_index(i)}、{strip_lao_prefix(title)}")
+        lines.append("")
+        # 每节照搬原文章内容；各节自带的 # 标题行已由节标题“{序号}、{标题}”承担，这里去掉
+        lines.append(drop_title_line(body).strip())
+        lines.append("")
+    return merged_title, "\n".join(lines)
+
+
+def run_merge(args):
+    """merge：把给定目录中的老实人报按给定数量一组合并，输出到给定输出目录。"""
+    src = Path(args.md_dir)
+    if not src.is_dir():
+        sys.exit(f"[FATAL] MD目录不存在: {src}")
+    files = sorted(p for p in src.glob("老实人报：*.md") if p.is_file())
+    if not files:
+        sys.exit(f"[FATAL] 目录下没有老实人报MD文件: {src}")
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    groups = []
+    for start in range(0, len(files), args.group_size):
+        groups.append(files[start:start + args.group_size])
 
     saved = []
-    for start in range(0, len(stories), CHUNK_SIZE):
-        chunk = stories[start:start + CHUNK_SIZE]
-        merged_title, merged_text = merge_stories(chunk)
-        fpath = out_dir / (safe_name(merged_title) + ".md")
+    for gi, group in enumerate(groups, 1):
+        stories = []
+        for path in group:
+            text = read_text(path)
+            title = extract_title(text, path.stem)
+            body = drop_title_line(text).strip()
+            stories.append((title, body))
+        merged_title, merged_text = merge_stories(stories)
+        fname = safe_name(merged_title) + ".md"
+        fpath = out_dir / fname
         fpath.write_text(merged_text, encoding="utf-8")
         saved.append(fpath)
-        print(f"[SAVE] {fpath} ({len(chunk)}篇, {len(merged_text)}字)")
+        print(f"[{gi}/{len(groups)}] 合并 {len(group)} 篇 -> {fpath}")
 
-    print(f"\n完成：转换 {len(stories)} 篇，合并保存 {len(saved)} 个文件到 {out_dir}")
+    print(f"\nmerge 完成：{len(files)} 篇，合并为 {len(saved)} 个文件，输出到 {out_dir}")
+
+
+# ── 主入口 ──────────────────────────────────────────────
+
+def main():
+    oai_logger.setLevel(logging.DEBUG)
+    ap = argparse.ArgumentParser(description="MD文章转“老实人报”情感故事（gen）并合并（merge）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    # gen
+    p_gen = sub.add_parser("gen", help="根据MD目录随机抽取并生成单篇老实人报（多线程）")
+    p_gen.add_argument("md_dir", nargs="?", default=".", help="MD源目录，默认当前目录")
+    p_gen.add_argument("-n", "--count", type=int, default=None,
+                       help="随机读取的MD文件数量，默认全部读取")
+    p_gen.add_argument("-o", "--out", default=".", help="输出目录，默认当前目录")
+    p_gen.add_argument("-r", "--max-review", type=int, default=3,
+                       help="审核最大次数，默认3")
+    p_gen.add_argument("-t", "--threads", type=int, default=32,
+                       help="并发线程数，默认32")
+    p_gen.add_argument("--key", default=os.environ.get("OPENAI_API_KEY"),
+                       help="LLM KEY，默认环境变量 OPENAI_API_KEY")
+    p_gen.add_argument("--host", default=os.environ.get("OPENAI_BASE_URL"),
+                       help="LLM地址，默认环境变量 OPENAI_BASE_URL")
+    p_gen.add_argument("--model", default=os.environ.get("OPENAI_CHAT_MODEL"),
+                       help="模型名称，默认环境变量 OPENAI_CHAT_MODEL")
+    p_gen.add_argument("--temp", type=float, default=0.95, help="采样温度，默认0.95")
+    p_gen.add_argument("--max-tokens", type=int, default=35000,
+                       help="单次生成最大token数，默认35000")
+    p_gen.set_defaults(func=run_gen)
+
+    # merge
+    p_merge = sub.add_parser("merge", help="将给定目录中的老实人报按数量一组合并成合集")
+    p_merge.add_argument("md_dir", nargs="?", default=".", help="老实人报MD目录，默认当前目录")
+    p_merge.add_argument("-o", "--out", default=".", help="输出目录，默认当前目录")
+    p_merge.add_argument("-g", "--group-size", type=int, default=10,
+                         help="每组篇数，默认10")
+    p_merge.set_defaults(func=run_merge)
+
+    args = ap.parse_args()
+    args.func(args)
 
 
 if __name__ == "__main__":
