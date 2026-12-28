@@ -82,7 +82,7 @@ def gen_md_files(src_dir: Path, num: int):
     return files
 
 
-def convert_one(client: OpenAIClient, model: str, src: Path, out_dir: Path) -> Path:
+def convert_one(client: OpenAIClient, model: str, src: Path, out_dir: Path, retry) -> Path:
     """把单个 MD 文件转成口播稿并保存到 out_dir，返回口播稿路径。"""
     text = src.read_text(encoding='utf-8')
     msgs = [
@@ -90,7 +90,7 @@ def convert_one(client: OpenAIClient, model: str, src: Path, out_dir: Path) -> P
         {'role': 'user', 'content': f'请转写下面这篇文章：\n\n{text}'},
     ]
     logger.info('转写中: %s', src.name)
-    ans = client.call_llm_retry(msgs, model, retry=5)
+    ans = client.call_llm_retry(msgs, model, retry=retry)
     title, body = parse_koubo(ans, src.name)
     dst = out_dir / f'{title}.md'
     dst.write_text(body + '\n', encoding='utf-8')
@@ -137,6 +137,7 @@ def main():
     parser.add_argument('-n', '--num', type=int, default=0,
                         help='读取的 MD 文件数量(0 表示全部)')
     parser.add_argument('-o', '--out-dir', default='.', help='口播稿输出目录')
+    parser.add_argument('-r', '--retry', type=int, default=1_000_000, help='重试次数')
     parser.add_argument('-m', '--model', default=os.environ.get('OPENAI_CHAT_MODEL', 'gpt-3.5-turbo'),
                         help='LLM 模型名(默认取环境变量 OPENAI_CHAT_MODEL)')
     parser.add_argument('-k', '--key', default=os.environ.get('OPENAI_API_KEY'),
@@ -177,7 +178,7 @@ def main():
     for src in files:
         title_hint = Path(src).stem
         try:
-            md_path = convert_one(client, args.model, src, out_dir)
+            md_path = convert_one(client, args.model, src, out_dir, args.retry)
             make_video_and_publish(md_path, work_dir, publish=not args.no_publish)
         except KeyboardInterrupt:
             raise
