@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+import random
 
 from BookerMarkdownTool.openai import OpenAIClient, logger as oai_logger
 
@@ -77,6 +78,7 @@ def gen_md_files(src_dir: Path, num: int):
     )
     if not files:
         raise SystemExit(f'目录 {src_dir} 下没有找到 MD 文件')
+    random.shuffle(files)
     if num and num < len(files):
         files = files[:num]
     return files
