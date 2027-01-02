@@ -25,10 +25,9 @@ from BookerMarkdownTool.openai import OpenAIClient, logger as oai_logger
 
 logger = logging.getLogger('gen_pub_koubo')
 
-TITLE_PREFIX = '龙哥 AI 学院：'
 
 # 口播稿写作要求（摘自 AGENTS.md），作为 system prompt 使用
-SYSTEM_PROMPT = f"""你是一个口播稿写手。请把用户给出的文章转写成口播稿，要求：
+SYSTEM_PROMPT = """你是一个口播稿写手。请把用户给出的文章转写成口播稿，要求：
 
 1. 开头添加主播介绍"大家好，我是飞龙，在这个视频中我将要给大家说一说 ..."
 2. 结尾添加"大家有什么想法，欢迎在评论区留言或私信我，记得一键三连哟。"，除此之外不要出现任何营销信息。
@@ -37,7 +36,7 @@ SYSTEM_PROMPT = f"""你是一个口播稿写手。请把用户给出的文章转
 5. 给口播稿起个吸引人的标题。
 
 输出格式（严格遵守）：
-第一行输出标题，且必须以"{TITLE_PREFIX}"为前缀；
+第一行输出标题，且必须以"{prefix}"为前缀；
 第二行为空行；
 之后是口播稿正文。
 除标题和正文外不要输出任何其他内容。"""
@@ -50,7 +49,7 @@ def sanitize_title(title: str) -> str:
     return title.strip()
 
 
-def parse_koubo(text: str, src_name: str):
+def parse_koubo(text: str, src_name: str, prefix: str):
     """从 LLM 输出中解析标题和正文，返回 (title, body)。"""
     lines = text.strip().splitlines()
     title = ''
@@ -65,8 +64,8 @@ def parse_koubo(text: str, src_name: str):
     body = '\n'.join(lines[idx:]).strip()
     if not title:
         title = sanitize_title(Path(src_name).stem)
-    if not title.startswith(TITLE_PREFIX):
-        title = TITLE_PREFIX + title
+    if not title.startswith(prefix):
+        title = prefix + title
     return title, body
 
 
@@ -84,16 +83,16 @@ def gen_md_files(src_dir: Path, num: int):
     return files
 
 
-def convert_one(client: OpenAIClient, model: str, src: Path, out_dir: Path, retry) -> Path:
+def convert_one(client: OpenAIClient, model: str, src: Path, out_dir: Path, prefix: str, retry) -> Path:
     """把单个 MD 文件转成口播稿并保存到 out_dir，返回口播稿路径。"""
     text = src.read_text(encoding='utf-8')
     msgs = [
-        {'role': 'system', 'content': SYSTEM_PROMPT},
+        {'role': 'system', 'content': SYSTEM_PROMPT.format(prefix=prefix)},
         {'role': 'user', 'content': f'请转写下面这篇文章：\n\n{text}'},
     ]
     logger.info('转写中: %s', src.name)
     ans = client.call_llm_retry(msgs, model, retry=retry)
-    title, body = parse_koubo(ans, src.name)
+    title, body = parse_koubo(ans, src.name, prefix)
     dst = out_dir / f'{title}.md'
     dst.write_text(body + '\n', encoding='utf-8')
     logger.info('已保存口播稿: %s', dst)
@@ -126,6 +125,8 @@ def make_video_and_publish(md_path: Path, work_dir: Path, publish: bool):
     if publish:
         run(f'pub-tool bili-video "{video}"', work_dir)
         run(f'pub-tool xhs-vid "{video}"', work_dir)
+        run(f'pub-tool zhihu-video "{video}"', work_dir)
+        run(f'pub-tool douyin "{video}"', work_dir)
         marker.touch()
         logger.info('已标记发布: %s', marker.name)
     else:
@@ -139,6 +140,7 @@ def main():
     parser.add_argument('-n', '--num', type=int, default=0,
                         help='读取的 MD 文件数量(0 表示全部)')
     parser.add_argument('-o', '--out-dir', default='.', help='口播稿输出目录')
+    parser.add_argument('-pf', '--prefix', default='龙哥 AI 学院', help='口播稿前缀')
     parser.add_argument('-r', '--retry', type=int, default=1_000_000, help='重试次数')
     parser.add_argument('-m', '--model', default=os.environ.get('OPENAI_CHAT_MODEL', 'gpt-3.5-turbo'),
                         help='LLM 模型名(默认取环境变量 OPENAI_CHAT_MODEL)')
@@ -157,6 +159,8 @@ def main():
         format='%(asctime)s %(levelname)s %(message)s',
     )
 
+    if not args.prefix.endswith('：'):
+        args.prefix += '：'
     src_dir = Path(args.src_dir).resolve()
     out_dir = Path(args.out_dir).resolve()
     work_dir = Path(args.work_dir).resolve() if args.work_dir else out_dir
@@ -180,7 +184,7 @@ def main():
     for src in files:
         title_hint = Path(src).stem
         try:
-            md_path = convert_one(client, args.model, src, out_dir, args.retry)
+            md_path = convert_one(client, args.model, src, out_dir, args.prefix, args.retry)
             make_video_and_publish(md_path, work_dir, publish=not args.no_publish)
         except KeyboardInterrupt:
             raise
